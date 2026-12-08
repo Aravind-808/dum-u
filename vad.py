@@ -35,13 +35,15 @@ class UtteranceDetector:
         start_thresh: float = 0.55,
         end_thresh: float = 0.35,
         pre_roll_frames: int = 8,  # ~256ms before trigger
-        hangover_frames: int = 16, # ~512ms silence after speech
-        max_frames: int = 300, # ~9.6s hard cap
+        hangover_frames: int = 16,  # ~512ms silence after speech
+        max_frames: int = 300,  # ~9.6s hard cap
     ):
         self.vad = vad
         self.start_thresh = start_thresh
         self.end_thresh = end_thresh
         self.pre_roll = deque(maxlen=pre_roll_frames)
+        self._base_hangover = hangover_frames
+        self._base_max_frames = max_frames
         self.hangover_limit = hangover_frames
         self.max_frames = max_frames
 
@@ -49,6 +51,14 @@ class UtteranceDetector:
         self.speech_hits = 0
         self.silence_count = 0
         self.frames: list[np.ndarray] = []
+
+    def set_dictation_mode(self, enabled: bool) -> None:
+        if enabled:
+            self.hangover_limit = 45  # ~1.44s pause tolerance while dictating
+            self.max_frames = 550     # ~17.6s chunk cap
+        else:
+            self.hangover_limit = self._base_hangover
+            self.max_frames = self._base_max_frames
 
     def process(self, frame_512: np.ndarray) -> tuple[float, np.ndarray | None]:
         p = self.vad.prob(frame_512)

@@ -1,90 +1,106 @@
-import json
 import time
+from typing import Callable
 import numpy as np
-import onnxruntime as ort
-from tokenizers import Tokenizer
+from moonshine_voice import (
+    ModelArch,
+    Transcriber,
+    TranscriptEventListener,
+    get_model_for_language,
+)
+
+STT_MODELS = {
+    "Medium Streaming (245M)": ModelArch.MEDIUM_STREAMING,
+    "Small Streaming (123M)": ModelArch.SMALL_STREAMING,
+    "Tiny Streaming (34M)": ModelArch.TINY_STREAMING,
+    "Base": ModelArch.BASE,
+    "Tiny": ModelArch.TINY,
+}
 
 
-class MoonshineSTT:
-    def __init__(self, model_dir: str = "models/moonshine_base"):
-        opts = ort.SessionOptions()
-        opts.intra_op_num_threads = 4
+class _PTTListener(TranscriptEventListener):
+    def __init__(self, on_partial: Callable[[str], None] | None = None):
+        super().__init__()
+        self.on_partial = on_partial
+        self.completed: list[str] = []
+        self.current_partial: str = ""
 
-        self.enc = ort.InferenceSession(
-            f"{model_dir}/onnx/encoder_model.onnx",
-            opts,
-            providers=["CPUExecutionProvider"],
-        )
-        self.dec = ort.InferenceSession(
-            f"{model_dir}/onnx/decoder_model_merged_int8.onnx",
-            opts,
-            providers=["CPUExecutionProvider"],
-        )
-        self.tok = Tokenizer.from_file(f"{model_dir}/tokenizer.json")
-        with open(f"{model_dir}/config.json", "r") as f:
-            self.cfg = json.load(f)
+    def reset(self) -> None:
+        self.completed.clear()
+        self.current_partial = ""
 
-        cfg_heads = self.cfg.get("decoder_num_key_value_heads") or self.cfg.get(
-            "decoder_num_attention_heads", 8
-        )
-        cfg_head_dim = self.cfg.get("hidden_size", 288) // self.cfg.get(
-            "decoder_num_attention_heads", 8
-        )
+    def on_line_started(self, event) -> None:
+        self.current_partial = ""
 
-        self.kv_specs = []
-        for inp in self.dec.get_inputs():
-            if inp.name.startswith("past_key_values."):
-                n_heads = inp.shape[1] if isinstance(inp.shape[1], int) else cfg_heads
-                head_dim = inp.shape[3] if isinstance(inp.shape[3], int) else cfg_head_dim
-                self.kv_specs.append((inp.name, (1, n_heads, 0, head_dim)))
-
-        self.out_names = [o.name for o in self.dec.get_outputs()]
-
-    def transcribe(self, audio_16k: np.ndarray) -> tuple[str, dict]:
-        t0 = time.perf_counter()
-        enc_out = self.enc.run(
-            None, {"input_values": audio_16k[None, :].astype(np.float32)}
-        )[0]
-        t_enc = (time.perf_counter() - t0) * 1000
-
-        past_kv = {name: np.zeros(shape, dtype=np.float32) for name, shape in self.kv_specs}
-
-        start_id = self.cfg.get("decoder_start_token_id", self.cfg.get("bos_token_id", 1))
-        eos_id = self.cfg.get("eos_token_id", 2)
-        max_pos = self.cfg.get("max_position_embeddings", 512)
-        max_len = min(max(8, int((len(audio_16k) / 16000 + 1) * 7)), max_pos)
-
-        tokens = [start_id]
-        t1 = time.perf_counter()
-
-        for step in range(max_len):
-            use_cache = step > 0
-            outputs = self.dec.run(
-                None,
-                {
-                    "input_ids": np.array([[tokens[-1]]], dtype=np.int64),
-                    "encoder_hidden_states": enc_out,
-                    "use_cache_branch": np.array([use_cache], dtype=bool),
-                    **past_kv,
-                },
+    def on_line_text_changed(self, event) -> None:
+        self.current_partial = (event.line.text or "").strip()
+        if self.on_partial is not None:
+            combined = " ".join(
+                p for p in [*self.completed, self.current_partial] if p
             )
-            logits = outputs[0]
-            next_tok = int(np.argmax(logits[0, -1]))
-            if next_tok == eos_id:
-                break
-            tokens.append(next_tok)
+            self.on_partial(combined)
 
-            for out_name, val in zip(self.out_names[1:], outputs[1:]):
-                kv_key = out_name.replace("present.", "past_key_values.", 1)
-                if not use_cache or ".decoder." in kv_key:
-                    past_kv[kv_key] = val
+    def on_line_completed(self, event) -> None:
+        text = (event.line.text or "").strip()
+        if text:
+            self.completed.append(text)
+        self.current_partial = ""
+        if self.on_partial is not None:
+            self.on_partial(" ".join(self.completed))
 
-        t_dec = (time.perf_counter() - t1) * 1000
-        text = self.tok.decode(tokens, skip_special_tokens=True).strip()
-        stats = {
-            "audio_s": len(audio_16k) / 16000.0,
-            "enc_ms": t_enc,
-            "dec_ms": t_dec,
-            "tokens": len(tokens) - 1,
-        }
-        return text, stats
+    def collect_text(self) -> str:
+        parts = list(self.completed)
+        if self.current_partial:
+            parts.append(self.current_partial)
+        return " ".join(parts).strip()
+
+
+class StreamingMoonshineSTT:
+    def __init__(
+        self,
+        model_label: str = "Medium Streaming (245M)",
+        language: str = "en",
+        update_interval: float = 0.25,
+        on_partial: Callable[[str], None] | None = None,
+    ):
+        self.language = language
+        self.update_interval = update_interval
+        self.model_label = model_label
+        self.listener = _PTTListener(on_partial=on_partial)
+
+        arch = STT_MODELS[model_label]
+        model_path, resolved_arch = get_model_for_language(language, arch)
+        self.transcriber = Transcriber(
+            model_path=model_path,
+            model_arch=resolved_arch,
+            update_interval=update_interval,
+        )
+        self.transcriber.add_listener(self.listener)
+        self._active = False
+        self._t_release = 0.0
+
+    def start_stream(self) -> None:
+        self.listener.reset()
+        self.transcriber.start()
+        self._active = True
+
+    def push_audio(self, chunk: np.ndarray, sample_rate: int = 16000) -> None:
+        if self._active:
+            self.transcriber.add_audio(chunk.astype(np.float32).tolist(), sample_rate)
+
+    def finish_stream(self) -> tuple[str, dict]:
+        if not self._active:
+            return "", {"stt_ms": 0.0}
+        self._t_release = time.perf_counter()
+        self.transcriber.stop()
+        self._active = False
+        stt_ms = (time.perf_counter() - self._t_release) * 1000.0
+        return self.listener.collect_text(), {"stt_ms": stt_ms}
+
+    def close(self) -> None:
+        try:
+            if self._active:
+                self.transcriber.stop()
+                self._active = False
+            self.transcriber.close()
+        except Exception:
+            pass

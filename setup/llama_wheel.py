@@ -35,16 +35,16 @@ for rel in releases:
         cu_m = re.search(r"cu(\d+)", tag + name)
         cu_ver = int(cu_m.group(1)) if cu_m else 0
         if cu_ver and driver_cuda and cu_ver > driver_cuda:
-            continue 
+            continue
 
-        is_cpu = 1 if cu_ver == 0 else 0
+        is_cuda = 1 if (cu_ver > 0 and driver_cuda > 0) else 0
         ver_m = re.search(r"v?(\d+)\.(\d+)\.(\d+)", tag)
         ver_tuple = tuple(map(int, ver_m.groups())) if ver_m else (0, 0, 0)
         is_all_variants = 1 if ver_tuple >= (0, 3, 39) else 0
         is_safe_old = 1 if ("basic" in (tag + name).lower() or "avx2" in (tag + name).lower()) else 0
 
-        if is_all_variants or is_safe_old or is_cpu:
-            matches.append(((is_cpu, is_all_variants, ver_tuple, cu_ver), name, asset["browser_download_url"]))
+        if is_all_variants or is_safe_old or is_cuda == 0:
+            matches.append(((is_cuda, is_all_variants, ver_tuple, cu_ver), name, asset["browser_download_url"]))
 
 matches.sort(reverse=True)
 if not matches:
